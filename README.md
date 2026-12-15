@@ -123,6 +123,22 @@ Extep.new(%{foo: 1})
 #=> %Extep{status: :ok, context: %{foo: 1, bar: 2, baz: 3}, message: nil}
 ```
 
+### `Extep.async/4`
+
+Like `async/3`, with per-step options:
+
+- `:timeout` — maximum time in ms for this step. When exceeded the step is shut down and treated as `{:error, :timeout}`.
+- `:default` — makes the step optional. On timeout, crash or `{:error, _}`, the default is stored under the key and the pipeline continues. A `{:halt, _}` still halts.
+
+```elixir
+Extep.new(%{merchant_id: id})
+|> Extep.async(:sms_usage, &fetch_sms_usage/1, timeout: 5_000, default: nil)
+|> Extep.async(:card, &fetch_card/1, timeout: 5_000, default: nil)
+|> Extep.return(&build/1)
+```
+
+The `timeout` given to `await/2` is still an upper bound for these steps.
+
 ### `Extep.await/2`
 
 Awaits all asynchronous tasks to finish.

@@ -21,7 +21,7 @@ defmodule Extep do
 
   alias __MODULE__
 
-  defstruct status: :ok, context: %{}, tasks: [], message: nil
+  defstruct status: :ok, context: %{}, tasks: [], message: nil, steps: %{}
 
   @type status :: :ok | :halted | :error
   @type context :: map()
@@ -30,7 +30,8 @@ defmodule Extep do
           status: status(),
           context: context(),
           tasks: tasks(),
-          message: any()
+          message: any(),
+          steps: %{reference() => map()}
         }
 
   defguardp is_ok(extep)
@@ -157,12 +158,81 @@ defmodule Extep do
     extep
   end
 
-  defp put_task([%Extep{} = extep | tail]) do
-    args = [%{extep | tasks: []} | tail]
-    task = Task.Supervisor.async_nolink(Extep.AsyncStepSupervisor, __MODULE__, :run, args)
+  @doc """
+  Like `async/3`, with per-step options.
 
-    %{extep | tasks: [task | extep.tasks]}
+  Plain `async/3` steps are governed only by the `timeout` given to `await/2`, which exits the
+  caller when it elapses or when a task crashes. These options make a single step
+  independently bounded and, optionally, non-fatal.
+
+  ## Options
+
+  * `:timeout` — maximum time (in ms) this step may take, counted from when it starts. When it
+    is exceeded the task is shut down and the step is treated as `{:error, :timeout}`, which
+    interrupts the pipeline like any other error (labeled with the step's key).
+    The `timeout` given to `await/2` still applies and is an upper bound for this one too.
+  * `:default` — makes the step optional. If it times out, crashes or returns `{:error, _}`,
+    `default` is stored under `ctx_key` and the pipeline continues. A `{:halt, _}` return
+    still halts the pipeline. Without `:default`, errors behave as usual and a crash still
+    exits the caller.
+
+  ## Examples
+
+      iex> Extep.new(%{user_id: 1})
+      ...> |> Extep.async(:user, fn _ctx -> {:ok, "Alice"} end, timeout: 1_000, default: nil)
+      ...> |> Extep.async(:slow, fn _ctx -> Process.sleep(:infinity) end, timeout: 10, default: [])
+      ...> |> Extep.await()
+      %Extep{status: :ok, context: %{user_id: 1, user: "Alice", slow: []}, message: nil}
+
+      iex> Extep.new()
+      ...> |> Extep.async(:slow, fn _ctx -> Process.sleep(:infinity) end, timeout: 10)
+      ...> |> Extep.await()
+      ...> |> Map.take([:status, :message])
+      %{status: :error, message: %{slow: :timeout}}
+  """
+  @spec async(t(), context_key(), context_mutator_fun(), keyword()) :: t()
+  def async(extep, ctx_key, fun, opts)
+      when is_ok(extep) and is_atom(ctx_key) and is_ctx_fun(fun) and is_list(opts) do
+    put_task([extep, ctx_key, fun], ctx_key, fun, Keyword.take(opts, [:timeout, :default]))
   end
+
+  def async(extep, ctx_key, fun, opts)
+      when is_interrupted(extep) and is_atom(ctx_key) and is_ctx_fun(fun) and is_list(opts) do
+    extep
+  end
+
+  defp put_task(args, ctx_key \\ nil, fun \\ nil, step_opts \\ [])
+
+  defp put_task([%Extep{} = extep | tail], ctx_key, fun, step_opts) do
+    snapshot = %{extep | tasks: [], steps: %{}}
+
+    task =
+      Task.Supervisor.async_nolink(Extep.AsyncStepSupervisor, __MODULE__, :run, [snapshot | tail])
+
+    %{
+      extep
+      | tasks: [task | extep.tasks],
+        steps: put_step(extep.steps, task, snapshot, ctx_key, fun, step_opts)
+    }
+  end
+
+  # Only steps given options are tracked, so plain async steps behave (and compare) as before.
+  defp put_step(steps, _task, _snapshot, _ctx_key, _fun, []), do: steps
+
+  defp put_step(steps, task, snapshot, ctx_key, fun, step_opts) do
+    spec = %{
+      snapshot: snapshot,
+      key: ctx_key,
+      fun: fun,
+      default: Keyword.fetch(step_opts, :default),
+      deadline: step_deadline(Keyword.get(step_opts, :timeout))
+    }
+
+    Map.put(steps, task.ref, spec)
+  end
+
+  defp step_deadline(nil), do: nil
+  defp step_deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
 
   @doc """
   Awaits completion of all pending async tasks and processes their results.
@@ -198,22 +268,27 @@ defmodule Extep do
   @spec await(t(), keyword()) :: map()
   def await(tasks, opts \\ [])
 
-  def await(%{tasks: [_ | _]} = extep, opts) when is_ok(extep) and is_list(opts) do
+  def await(%{tasks: [_ | _], steps: steps} = extep, opts)
+      when is_ok(extep) and map_size(steps) == 0 and is_list(opts) do
     timeout = Keyword.get(opts, :timeout, 10_000)
 
     extep =
       extep.tasks
       |> Task.await_many(timeout)
-      |> Enum.reverse()
-      |> Enum.reduce_while(extep, fn
-        x, acc when is_ok(x) ->
-          {:cont, %{acc | context: Map.merge(acc.context, x.context)}}
-
-        x, acc when is_interrupted(x) ->
-          {:halt, %{x | context: Map.merge(acc.context, x.context)}}
-      end)
+      |> merge_results(extep)
 
     %{extep | tasks: []}
+  end
+
+  def await(%{tasks: [_ | _]} = extep, opts) when is_ok(extep) and is_list(opts) do
+    deadline = System.monotonic_time(:millisecond) + Keyword.get(opts, :timeout, 10_000)
+
+    extep =
+      extep.tasks
+      |> Enum.map(&collect(&1, Map.get(extep.steps, &1.ref), deadline))
+      |> merge_results(extep)
+
+    %{extep | tasks: [], steps: %{}}
   end
 
   def await(extep, _opts) when is_interrupted(extep), do: shutdown_tasks(extep)
@@ -223,10 +298,56 @@ defmodule Extep do
   defp shutdown_tasks(%Extep{tasks: [_ | _]} = extep) do
     Enum.each(extep.tasks, &Task.shutdown(&1, :brutal_kill))
 
-    %{extep | tasks: []}
+    %{extep | tasks: [], steps: %{}}
   end
 
   defp shutdown_tasks(%Extep{tasks: []} = extep), do: extep
+
+  # Tasks are stored newest first; results are merged in the order the steps were started.
+  defp merge_results(results, extep) do
+    results
+    |> Enum.reverse()
+    |> Enum.reduce_while(extep, fn
+      x, acc when is_ok(x) ->
+        {:cont, %{acc | context: Map.merge(acc.context, x.context)}}
+
+      x, acc when is_interrupted(x) ->
+        {:halt, %{x | context: Map.merge(acc.context, x.context)}}
+    end)
+  end
+
+  # A step without options keeps the `Task.await_many/2` behavior: a crash or timeout exits.
+  defp collect(task, nil, deadline),
+    do: task |> List.wrap() |> Task.await_many(remaining(deadline)) |> hd()
+
+  defp collect(task, step, deadline) do
+    wait = remaining(Enum.min([deadline, step.deadline || deadline]))
+
+    case Task.yield(task, wait) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> settle(result, step)
+      nil -> failed(step, :timeout)
+      {:exit, reason} -> failed(step, {:exit, reason, task})
+    end
+  end
+
+  # An optional step (`:default`) turns an error into its default; halts are left alone.
+  defp settle(%Extep{status: :error}, %{default: {:ok, default}} = step),
+    do: use_default(step, default)
+
+  defp settle(result, _step), do: result
+
+  defp failed(%{default: {:ok, default}} = step, _reason), do: use_default(step, default)
+
+  defp failed(step, :timeout),
+    do: interrupt(step.snapshot, {:error, :timeout}, step.fun, step.key)
+
+  defp failed(_step, {:exit, reason, task}), do: exit({reason, {Task, :await_many, [[task]]}})
+
+  defp use_default(step, default) do
+    %{step.snapshot | context: Map.put(step.snapshot.context, step.key, default)}
+  end
+
+  defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
 
   @doc """
   Runs a checker function on the context without modifying it.

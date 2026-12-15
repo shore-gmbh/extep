@@ -245,6 +245,151 @@ defmodule ExtepTest do
     end
   end
 
+  describe "async/4" do
+    test "plain async steps are not tracked" do
+      extep = Extep.new() |> Extep.async(:a, fn _ -> {:ok, 1} end)
+
+      assert extep.steps == %{}
+    end
+
+    test "returns an interrupted extep untouched" do
+      extep = %Extep{status: :error, message: "boom"}
+
+      assert Extep.async(extep, :a, fn _ -> {:ok, 1} end, timeout: 10) == extep
+    end
+
+    test "a step within its timeout stores its value" do
+      extep =
+        Extep.new(%{foo: 1})
+        |> Extep.async(:a, fn ctx -> {:ok, ctx.foo + 1} end, timeout: 1_000)
+        |> Extep.await()
+
+      assert extep == %Extep{status: :ok, context: %{foo: 1, a: 2}}
+    end
+
+    test "a step over its timeout is an error labeled with its key" do
+      extep =
+        Extep.new(%{foo: 1})
+        |> Extep.async(:slow, fn _ -> Process.sleep(:infinity) end, timeout: 10)
+        |> Extep.await()
+
+      assert %Extep{status: :error, context: %{foo: 1}, message: %{slow: :timeout}, tasks: []} =
+               extep
+    end
+
+    test "a step over its timeout does not wait for the await timeout" do
+      {micros, _} =
+        :timer.tc(fn ->
+          Extep.new()
+          |> Extep.async(:slow, fn _ -> Process.sleep(:infinity) end, timeout: 20)
+          |> Extep.await(timeout: 5_000)
+        end)
+
+      assert micros < 1_000_000
+    end
+
+    test "the timed out task is shut down" do
+      extep = Extep.async(Extep.new(), :slow, fn _ -> Process.sleep(:infinity) end, timeout: 10)
+      [task] = extep.tasks
+
+      Extep.await(extep)
+
+      refute Process.alive?(task.pid)
+    end
+
+    test "default is used when the step times out" do
+      extep =
+        Extep.new()
+        |> Extep.async(:slow, fn _ -> Process.sleep(:infinity) end, timeout: 10, default: [])
+        |> Extep.await()
+
+      assert extep == %Extep{status: :ok, context: %{slow: []}}
+    end
+
+    test "default is used when the step returns an error" do
+      extep =
+        Extep.new()
+        |> Extep.async(:a, fn _ -> {:error, "nope"} end, default: nil)
+        |> Extep.await()
+
+      assert extep == %Extep{status: :ok, context: %{a: nil}}
+    end
+
+    test "default is used when the step crashes" do
+      extep =
+        Extep.new()
+        |> Extep.async(:a, fn _ -> raise "boom" end, default: :fallback)
+        |> Extep.await()
+
+      assert extep == %Extep{status: :ok, context: %{a: :fallback}}
+    end
+
+    test "default is also bounded by the await timeout" do
+      extep =
+        Extep.new()
+        |> Extep.async(:slow, fn _ -> Process.sleep(:infinity) end, default: :fallback)
+        |> Extep.await(timeout: 20)
+
+      assert extep == %Extep{status: :ok, context: %{slow: :fallback}}
+    end
+
+    test "default does not swallow a halt" do
+      extep =
+        Extep.new()
+        |> Extep.async(:a, fn _ -> {:halt, {:ok, "stop"}} end, default: nil)
+        |> Extep.await()
+
+      assert %Extep{status: :halted, message: {:ok, "stop"}} = extep
+    end
+
+    test "a crash without default still exits the caller" do
+      Process.flag(:trap_exit, true)
+
+      extep = Extep.async(Extep.new(), :a, fn _ -> exit(:kaboom) end, timeout: 1_000)
+
+      assert {:kaboom, _} = catch_exit(Extep.await(extep))
+    end
+
+    test "mixes with plain steps and keeps the start order when merging" do
+      extep =
+        Extep.new(%{base: 0})
+        |> Extep.async(:plain, fn _ -> {:ok, 1} end)
+        |> Extep.async(:slow, fn _ -> Process.sleep(:infinity) end, timeout: 10, default: 2)
+        |> Extep.async(:fast, fn _ -> {:ok, 3} end, timeout: 1_000, default: nil)
+        |> Extep.await()
+
+      assert extep == %Extep{status: :ok, context: %{base: 0, plain: 1, slow: 2, fast: 3}}
+    end
+
+    test "a failing plain step still interrupts alongside optional steps" do
+      extep =
+        Extep.new()
+        |> Extep.async(:optional, fn _ -> {:error, "ignored"} end, default: nil)
+        |> Extep.async(:required, fn _ -> {:error, "fatal"} end)
+        |> Extep.await()
+
+      assert %Extep{status: :error, message: %{required: "fatal"}} = extep
+    end
+
+    test "return/3 awaits steps with options" do
+      assert {:ok, %{a: 1, b: nil}} =
+               Extep.new()
+               |> Extep.async(:a, fn _ -> {:ok, 1} end, timeout: 1_000)
+               |> Extep.async(:b, fn _ -> Process.sleep(:infinity) end, timeout: 10, default: nil)
+               |> Extep.return(fn ctx -> {:ok, Map.take(ctx, [:a, :b])} end)
+    end
+
+    test "run/3 awaits pending steps with options before running" do
+      extep =
+        Extep.new()
+        |> Extep.async(:a, fn _ -> Process.sleep(:infinity) end, timeout: 10, default: 0)
+        |> Extep.run(:b, fn ctx -> {:ok, ctx.a + 1} end)
+
+      assert extep.context == %{a: 0, b: 1}
+      assert extep.steps == %{}
+    end
+  end
+
   describe "await/2" do
     test "await with no tasks returns same extep" do
       extep = %Extep{status: :ok, context: %{key: "value"}, tasks: [], message: nil}
